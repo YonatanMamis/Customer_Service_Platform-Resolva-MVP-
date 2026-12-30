@@ -1,0 +1,1815 @@
+## 1. Purpose
+
+This document defines the proposed PostgreSQL database schema for the Resolva MVP.
+
+It establishes:
+
+- The platform's persistent data model.
+- Table responsibilities and relationships.
+- Primary keys, foreign keys, and integrity constraints.
+- Indexing requirements.
+- Data deletion behavior.
+- PostgreSQL Row-Level Security (RLS) requirements.
+- Transaction-scoped database identity and operation contexts.
+- The boundary between existing store data and Resolva-owned data.
+
+This document is the database design reference for implementation.
+
+It does not define application business logic, API behavior, or AI tool capabilities. Those responsibilities remain in their respective documents.
+
+## 2. Database Architecture
+
+### 2.1 Database Organization
+
+The MVP uses one PostgreSQL database shared with the existing store database.
+
+The database initially uses the `public` schema for both existing store tables and Resolva-owned tables.
+
+Logical separation is maintained through table ownership, naming, database privileges, and the Database Access Layer rather than introducing additional PostgreSQL schemas.
+
+The platform does not create a separate database for each logical component.
+
+### 2.2 PostgreSQL Requirements
+
+- Target PostgreSQL version: 15 or newer.
+- UUID primary keys for Resolva-owned tables and normalized UUID relationships to the existing `orders` table.
+- `pgvector` extension for knowledge embeddings.
+- Parameterized SQL for all application queries.
+- Database-managed foreign keys and integrity constraints.
+- RLS on applicable protected tables.
+- Version-controlled SQL migrations.
+- No automatic schema modifications during application startup.
+
+### 2.3 Database Roles
+
+The database must distinguish between the following responsibilities:
+
+| Database role | Responsibility |
+|---|---|
+| Migration / maintenance role | Owns and modifies database schema; performs privileged maintenance |
+| Resolva runtime role | Performs authorized application operations |
+| Existing store runtime role | Retains the privileges required by the existing store application |
+
+The Resolva runtime role must:
+
+- Not be a superuser.
+- Not have `BYPASSRLS`.
+- Not own protected tables.
+- Have only the privileges required by the application.
+- Never be exposed to the frontend or external AI providers.
+
+The migration/maintenance role must not be used as the normal application connection.
+
+The existing store application must not automatically inherit Resolva's privileges.
+
+**Important:** Existing store permissions and RLS behavior must be inspected before applying policies to shared tables. Enabling and forcing RLS on an existing store table can change the behavior of the store application. This must be coordinated rather than applied blindly. If RLS is enabled and forced on `orders`, the existing store runtime must receive an explicitly tested policy that preserves its required access, or the migration must defer forcing RLS on that shared table until compatibility is established.
+
+## 3. Data Ownership
+
+The database contains two categories of data.
+
+### 3.1 Existing Store Data
+
+The following data belongs to the existing store system:
+
+- `orders`
+- Any other existing store-specific tables required by the mock store.
+
+Resolva consumes the relevant store records for customer-support functionality.
+
+Resolva does not implement order creation, editing, cancellation, or deletion.
+
+The existing store schema must be inspected before migrations are written. This document defines the required integration contract but does not invent additional order fields. The selected integration target is UUID-based: the existing order identifiers and customer ownership relationship must be migrated to the UUID relationships described in Section 6.2.
+
+### 3.2 Resolva-Owned Data
+
+Resolva introduces the following tables:
+
+| Table | Responsibility |
+|---|---|
+| `users` | User accounts and authentication identity |
+| `sessions` | Server-side authentication sessions |
+| `email_verification_tokens` | Account-unlocking verification tokens |
+| `tickets` | Customer support tickets |
+| `active_complaint_types` | Active ticket complaint classifications |
+| `conversations` | AI conversation lifecycle and usage counters |
+| `messages` | Persisted conversation messages |
+| `tool_executions` | Records of AI tool executions |
+| `conversation_interaction_locks` | Cross-instance conversation interaction coordination |
+| `knowledge_documents` | Approved knowledge-document metadata |
+| `knowledge_chunks` | Searchable document chunks and embeddings |
+
+The platform-owned tables must not be treated as existing store data merely because they share the same PostgreSQL database.
+
+## 4. General Schema Conventions
+
+### 4.1 Primary Keys
+
+All Resolva-owned tables use UUID primary keys.
+
+```sql
+id UUID PRIMARY KEY DEFAULT gen_random_uuid()
+```
+
+UUIDs are generated by PostgreSQL. The application must not depend on sequential identifiers.
+
+The existing `orders.id` column must also be migrated to `UUID` as part of the selected UUID-normalization integration, if it is not already UUID-compatible.
+
+### 4.2 Foreign Keys
+
+Foreign keys enforce relationships between records.
+
+Deletion behavior must be explicitly declared for each relationship.
+
+Application-level validation does not replace database-level referential integrity.
+
+### 4.3 Predefined Values
+
+Predefined values are represented using `TEXT` columns with `CHECK` constraints rather than PostgreSQL ENUM types.
+
+This makes future changes to permitted values easier to manage through migrations.
+
+### 4.4 Timestamps
+
+Platform timestamps use:
+
+```sql
+TIMESTAMP WITHOUT TIME ZONE
+```
+
+Values represent Israeli local time.
+
+The PostgreSQL database timezone must be configured as `Asia/Jerusalem` so that `NOW()` and `CURRENT_TIMESTAMP`, when assigned to `TIMESTAMP WITHOUT TIME ZONE` columns, are interpreted as Israeli local wall-clock time.
+
+Configure the database:
+
+```sql
+ALTER DATABASE your_database_name
+SET timezone TO 'Asia/Jerusalem';
+```
+
+Verify the setting on a newly established connection:
+
+```sql
+SHOW TIME ZONE;
+```
+
+Expected result:
+
+```text
+Asia/Jerusalem
+```
+
+Database-level settings apply to new sessions. Existing pooled connections must be recycled after the setting is changed. Application connection configuration must not override this timezone with a different value.
+
+Automatically generated timestamp defaults use:
+
+```sql
+DEFAULT NOW()
+```
+
+For example:
+
+```sql
+created_at TIMESTAMP WITHOUT TIME ZONE
+    NOT NULL DEFAULT NOW()
+```
+
+The MVP does not implement general multi-time-zone handling or UTC conversion. The design intentionally stores Israeli local wall-clock values without retaining an offset or timezone identifier in each row.
+
+### 4.5 Required Fields
+
+Required fields must explicitly use `NOT NULL`.
+
+Optional relationships and fields must be nullable.
+
+### 4.6 Naming
+
+- Tables use plural snake_case.
+- Columns use snake_case.
+- Primary keys use `id`.
+- Foreign keys use the referenced entity name followed by `_id`.
+- Boolean fields use descriptive names.
+- Timestamps use `_at`.
+
+## 5. Entity Relationship Overview
+
+The main relationships are:
+
+```mermaid
+erDiagram
+    USERS ||--o{ SESSIONS : has
+    USERS ||--o{ EMAIL_VERIFICATION_TOKENS : receives
+    USERS ||--o{ ORDERS : owns
+    USERS ||--o{ TICKETS : creates
+    USERS o|--o{ TICKETS : handles
+    ORDERS o|--o{ TICKETS : relates_to
+
+    USERS ||--o{ CONVERSATIONS : owns
+    CONVERSATIONS ||--o{ MESSAGES : contains
+    MESSAGES ||--o{ TOOL_EXECUTIONS : initiates
+    CONVERSATIONS ||--o| CONVERSATION_INTERACTION_LOCKS : coordinates
+
+    KNOWLEDGE_DOCUMENTS ||--o{ KNOWLEDGE_CHUNKS : contains
+```
+
+`ORDERS` represents the existing store-owned table. The diagram shows the intended relationships, not a complete definition of its existing store-specific columns.
+
+## 6. Table Definitions
+
+### 6.1 `users`
+
+**Ownership:** Resolva account data.
+
+The `users` table stores account information required for authentication and authorization.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | User identifier |
+| `email` | TEXT | NOT NULL | Account email |
+| `password_hash` | TEXT | NOT NULL | Secure password hash |
+| `role` | TEXT | NOT NULL, CHECK | Platform role |
+| `security_status` | TEXT | NOT NULL, CHECK | Account security state |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Account creation |
+| `updated_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Last account update |
+
+#### Role constraint
+
+```sql
+CHECK (
+    role IN ('Customer', 'Employee', 'Admin')
+)
+```
+
+#### Security status constraint
+
+```sql
+CHECK (
+    security_status IN ('active', 'temporarily_locked')
+)
+```
+
+#### Email uniqueness
+
+Email addresses must be unique regardless of letter casing.
+
+```sql
+CREATE UNIQUE INDEX users_email_unique
+ON users (LOWER(email));
+```
+
+Application Services normalize email input before storing it. PostgreSQL independently enforces uniqueness.
+
+#### Account timestamps
+
+`created_at` records when the account was created.
+
+`updated_at` records the most recent modification to the account, including account-security status changes.
+
+A `BEFORE UPDATE` trigger must set `updated_at = NOW()` whenever a user row is updated. The application must not be responsible for remembering to update this timestamp on every account update. The trigger can use the following function and table trigger:
+
+```sql
+CREATE OR REPLACE FUNCTION set_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER users_set_updated_at
+BEFORE UPDATE ON users
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+```
+
+A separate `last_login_at`, `locked_at`, `unlocked_at`, or `last_activity_at` column is not introduced in the MVP. Session records provide the available session-creation information, while the current `security_status` represents the current lock state. No account-security audit history is introduced.
+
+`email_verified_at` is not introduced because permanent email-verification state is not part of the current account model. Email verification is used by the existing account-unlocking workflow.
+
+#### Account rules
+
+- Roles are immutable through ordinary account updates.
+- Changing a role requires deleting the previous account and creating a new account with the desired role.
+- Account security status may change through the defined security workflow.
+- Password hashes must be generated using an appropriate password-hashing algorithm.
+- Passwords must never be stored in plaintext.
+
+#### Access restrictions
+
+The `users` table contains sensitive authentication information.
+
+Ordinary platform roles do not grant unrestricted access to user records. Access must be limited to explicitly authorized backend operations, including authentication, session validation, verification, account unlocking, and narrowly scoped user-related operations.
+
+### 6.2 `orders`
+
+**Ownership:** Existing store system.
+
+The `orders` table represents the store's existing order records.
+
+Resolva retrieves order information but does not manage order creation, editing, or deletion.
+
+#### Required integration contract
+
+The selected integration is **Option A: normalize the existing order identifiers and ownership relationship to UUID**.
+
+The existing table must provide:
+
+| Column | Requirement |
+|---|---|
+| `id` | UUID primary key |
+| `customer_id` | UUID, NOT NULL, references `users.id` |
+
+The target ownership relationship is:
+
+```sql
+customer_id UUID NOT NULL
+    REFERENCES users(id)
+    ON DELETE CASCADE
+```
+
+The table must also provide a composite unique key:
+
+```sql
+UNIQUE (id, customer_id)
+```
+
+Although `id` is already a primary key, the composite unique key is required as the referenced key for the ticket-to-order composite foreign key.
+
+After migration, `orders.customer_id` stores the corresponding Resolva Customer's `users.id`. Existing store customer identifiers must be mapped to the corresponding platform user UUIDs as part of the migration. The exact mapping procedure depends on the existing store schema and must be established after that schema is inspected.
+
+**Migration requirements:**
+
+- Inspect the actual `orders` definition and every table that references `orders.id` or the existing customer identifier.
+- Determine whether `orders.id` and the customer ownership column already use UUID. If not, migrate the identifiers and all dependent foreign keys consistently.
+- Establish a reliable mapping from existing store customers to Resolva `users.id` values before changing `customer_id`.
+- Preserve every existing store-specific order column and its meaning. This document does not replace the store's order schema with a reduced Resolva-specific table.
+- Verify that existing store queries and writes continue to work after the migration.
+- Do not apply the migration until the actual schema and dependent relationships have been inspected.
+
+The UUID target is decided. The source column definitions, existing values, dependent tables, and exact migration steps remain to be verified against the existing store database; they must not be guessed.
+
+#### Index
+
+Order retrieval by customer and creation time must be supported if the existing order table contains a compatible `created_at` column:
+
+```sql
+CREATE INDEX orders_customer_created_at_idx
+ON orders (customer_id, created_at DESC);
+```
+
+If the existing table does not have `created_at`, inspect the actual order retrieval and sorting requirements and adapt the index to existing columns rather than adding an arbitrary replacement field.
+
+#### Ownership and deletion
+
+- Each order belongs to exactly one Customer.
+- A Customer may own multiple orders.
+- Deleting a Customer cascades to their associated orders, according to the existing architecture decision.
+- Resolva does not independently delete or modify orders.
+
+### 6.3 `tickets`
+
+**Ownership:** Resolva.
+
+The `tickets` table stores customer-support tickets.
+
+Each ticket belongs to one Customer and may optionally reference one order.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Ticket identifier |
+| `customer_id` | UUID | NOT NULL, FK | Customer who owns the ticket |
+| `order_id` | UUID | Nullable, composite FK | Associated store order |
+| `handling_employee_id` | UUID | Nullable, FK | Employee handling the ticket |
+| `complaint_type` | TEXT | NOT NULL, CHECK, trigger | Ticket classification |
+| `description` | TEXT | NOT NULL | Complaint and subsequent handling information |
+| `status` | TEXT | NOT NULL, CHECK | Ticket lifecycle state |
+| `cancellation_reason` | TEXT | Nullable | Reason for requesting cancellation |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Ticket creation |
+| `updated_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Last ticket update |
+
+#### Customer relationship
+
+```sql
+customer_id UUID NOT NULL
+    REFERENCES users(id)
+    ON DELETE CASCADE
+```
+
+Deleting a Customer permanently deletes their associated tickets.
+
+#### Order relationship
+
+A ticket may exist without an associated order.
+
+The database must guarantee that a ticket cannot reference an order belonging to another Customer.
+
+The relationship is implemented through a composite foreign key:
+
+```sql
+FOREIGN KEY (order_id, customer_id)
+    REFERENCES orders (id, customer_id)
+    ON DELETE SET NULL (order_id)
+```
+
+This requires PostgreSQL 15 or newer.
+
+This requires `tickets.order_id` and `orders.id` to use the same UUID type, and the composite ownership columns to have matching types.
+
+The behavior is:
+
+- A ticket cannot reference another Customer's order.
+- A ticket may have `order_id = NULL`.
+- Deleting an order sets only the ticket's `order_id` to `NULL`.
+- The ticket's `customer_id` remains unchanged.
+- The ticket remains available for Employee and Admin review.
+
+This order-deletion behavior is separate from ticket deletion and must not be confused with soft deletion.
+
+#### Handling Employee relationship
+
+```sql
+handling_employee_id UUID NULL
+    REFERENCES users(id)
+    ON DELETE SET NULL
+```
+
+The field identifies the Employee handling the ticket.
+
+The Application Service must verify that the referenced user has the `Employee` role before assigning the field. The database foreign key guarantees that the referenced user exists; role validation remains an Application Service responsibility.
+
+Deleting an employee account sets `handling_employee_id` to `NULL` and preserves the ticket.
+
+This field does not introduce a separate ticket status or assignment workflow. The MVP does not introduce advanced employee assignment functionality.
+
+#### Ticket status constraint
+
+```sql
+CHECK (
+    status IN (
+        'Open',
+        'Cancellation_Requested',
+        'Finished'
+    )
+)
+```
+
+The database validates the permitted status values. Application Services validate the actual lifecycle transitions. No database trigger is introduced for status transitions.
+
+#### Complaint type
+
+The `complaint_type` column stores the complaint classification directly as text. It does not reference a separate complaint-types lookup table.
+
+The permanent recognized complaint taxonomy is the customer-oriented taxonomy selected for the MVP. It contains exactly these 20 values:
+
+```sql
+CHECK (
+    complaint_type IN (
+        'order_status',
+        'order_cancellation',
+        'order_modification',
+        'shipping_delay',
+        'delivery_issue',
+        'tracking_issue',
+        'missing_item',
+        'wrong_item',
+        'damaged_item',
+        'defective_item',
+        'product_quality',
+        'product_information',
+        'product_availability',
+        'payment_failure',
+        'duplicate_charge',
+        'refund_request',
+        'refund_delay',
+        'return_request',
+        'exchange_request',
+        'other'
+    )
+)
+```
+
+The values are stable lowercase `snake_case` identifiers. Their customer-oriented meaning makes them suitable for AI classification across different store organizations without requiring the customer to identify the internal operational root cause.
+
+The permanent constraint includes all recognized values, including any values that may later be deactivated. Deactivation is controlled separately through `active_complaint_types`.
+
+#### Active complaint-type trigger
+
+A `BEFORE INSERT OR UPDATE OF complaint_type` trigger validates the selected complaint type against `active_complaint_types`.
+
+The trigger must:
+
+- Reject insertion using an inactive complaint type.
+- Reject changing an existing ticket to an inactive complaint type.
+- Allow an existing ticket to retain a complaint type that has since been deactivated.
+- Avoid executing when unrelated fields such as `description` are updated.
+- Not replace the permanent 20-value `CHECK` constraint.
+
+The initial seed data should activate all 20 recognized complaint types. Future deactivation removes a value from `active_complaint_types` but does not remove it from the permanent `tickets.complaint_type` check constraint.
+
+The trigger must not be attached to every ticket update.
+
+#### Cancellation reason
+
+`cancellation_reason` stores the submitted reason for requesting cancellation.
+
+The submitted reason is preserved word-for-word.
+
+It is nullable because a ticket does not always have a cancellation request.
+
+When a cancellation request is rejected and the ticket returns to `Open`, the Application Service clears the field. The MVP does not retain a separate cancellation-request history.
+
+#### Description
+
+`description` stores the original complaint text.
+
+The original Customer complaint must be preserved.
+
+When an Employee or Admin marks a ticket Finished, the handling reason is appended to the description rather than replacing the original complaint.
+
+When an Admin rejects a completion or cancellation request, the rejection reason is also appended to the description.
+
+The MVP does not maintain a separate ticket-history table.
+
+#### Ticket timestamps
+
+`created_at` records initial ticket creation.
+
+`updated_at` changes whenever a successful operation modifies the ticket. The responsible Application Service must update it as part of the same transaction as the ticket modification.
+
+#### Ticket indexes
+
+```sql
+CREATE INDEX tickets_created_at_idx
+ON tickets (created_at DESC);
+
+CREATE INDEX tickets_customer_created_at_idx
+ON tickets (customer_id, created_at DESC);
+
+CREATE INDEX tickets_order_id_idx
+ON tickets (order_id);
+
+CREATE INDEX tickets_handling_employee_idx
+ON tickets (handling_employee_id);
+```
+
+The first index supports dashboard filtering and sorting by creation time. The second supports Customer-owned ticket retrieval. The remaining indexes support relationship lookups and employee-handling queries.
+
+No additional dashboard filtering indexes are introduced because the MVP dashboard filters by `created_at` only.
+
+### 6.4 `active_complaint_types`
+
+**Ownership:** Resolva configuration.
+
+This table contains the currently active complaint types that can be assigned to new tickets or existing tickets being reclassified.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `complaint_type` | TEXT | Primary key | Complaint classification |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Activation record creation |
+
+The table contains only active complaint types.
+
+The initial seed data contains all 20 values defined in Section 6.3. Deactivated complaint types are removed from this table, but remain permitted in the permanent recognized-value constraint on `tickets`.
+
+#### Access
+
+The Resolva runtime role receives read-only access.
+
+Modifications are performed through the separate privileged database-maintenance role.
+
+The AI agent cannot modify this table.
+
+### 6.5 `sessions`
+
+**Ownership:** Resolva authentication.
+
+The `sessions` table stores server-side authentication sessions.
+
+The browser receives an opaque session identifier through the established `HttpOnly`, `Secure`, `SameSite=Strict` cookie.
+
+The raw session identifier is not stored in the database. Instead, the backend stores a cryptographic hash of the identifier.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Session record identifier |
+| `user_id` | UUID | NOT NULL, FK | Account associated with the session |
+| `session_token_hash` | CHAR(64) | NOT NULL, UNIQUE | SHA-256 hexadecimal hash of the session identifier |
+| `user_agent_fingerprint` | BYTEA | NOT NULL, 32-byte CHECK | HMAC-SHA-256 fingerprint of the User-Agent value |
+| `ip_prefix_fingerprint` | BYTEA | NOT NULL, 32-byte CHECK | HMAC-SHA-256 fingerprint of the normalized network prefix |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Session creation |
+| `expires_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL | Session expiration |
+| `revoked_at` | TIMESTAMP WITHOUT TIME ZONE | Nullable | Session revocation |
+
+Raw User-Agent values and raw IP addresses are not stored in the session table. The two fingerprints are stored separately as binary SHA-256 outputs.
+
+#### Fingerprint generation and IP binding
+
+Both fingerprints are generated by the trusted backend using HMAC-SHA-256 and a secret key stored outside PostgreSQL in the application's secrets configuration. The HMAC inputs must be domain-separated (for example, a `user-agent:` prefix for the User-Agent input and an `ip-prefix:` prefix for the network input) so the two fingerprint purposes cannot be confused.
+
+- `user_agent_fingerprint` is calculated from the User-Agent value received when the session is created and is compared with the corresponding fingerprint calculated on subsequent requests.
+- `ip_prefix_fingerprint` is calculated from a normalized network prefix rather than the exact IP address.
+- IPv4 addresses are normalized to their `/24` network prefix.
+- IPv6 addresses are normalized to their `/56` network prefix.
+- The canonical input must include the address family and prefix length so the HMAC input is unambiguous.
+- Subsequent requests must use the same normalization rules before comparison.
+- IP information must be derived from the direct connection or a correctly configured trusted-proxy chain. Untrusted client-supplied forwarding headers must not be treated as authoritative.
+
+This is the selected network-prefix binding policy. It tolerates ordinary IP address changes within the selected prefix while still detecting a change to a different network prefix.
+
+The HMAC key must never be stored in the database or exposed to the frontend. Rotating the HMAC key invalidates existing fingerprints; the selected MVP behavior is to revoke existing sessions as part of the planned key rotation and require affected users to authenticate again, rather than introducing a fingerprint-key versioning mechanism. A planned key rotation must not be treated as evidence of an individual user's suspicious behavior.
+
+#### Constraints
+
+```sql
+CHECK (octet_length(user_agent_fingerprint) = 32)
+```
+
+```sql
+CHECK (octet_length(ip_prefix_fingerprint) = 32)
+```
+
+```sql
+CHECK (expires_at > created_at)
+```
+
+```sql
+CHECK (
+    revoked_at IS NULL
+    OR revoked_at >= created_at
+)
+```
+
+#### User relationship
+
+```sql
+user_id UUID NOT NULL
+    REFERENCES users(id)
+    ON DELETE CASCADE
+```
+
+Deleting a user deletes their associated sessions.
+
+#### Indexes
+
+```sql
+CREATE UNIQUE INDEX sessions_token_hash_unique
+ON sessions (session_token_hash);
+
+CREATE INDEX sessions_user_id_idx
+ON sessions (user_id);
+
+CREATE INDEX sessions_expiration_idx
+ON sessions (expires_at);
+```
+
+The unique constraint on `session_token_hash` prevents duplicate stored session credentials.
+
+#### Session lifecycle
+
+- A new session is created after successful authentication.
+- A new unpredictable session identifier is generated for each login.
+- Only its hash is stored.
+- The two client-binding fingerprints are calculated at session creation.
+- Individual logout sets `revoked_at`.
+- Account locking globally revokes all associated sessions.
+- Expired and revoked records are eventually removed by the scheduled cleanup operation.
+
+Session validation must check expiration, revocation, the account's current security status, the User-Agent fingerprint, and the IP-prefix fingerprint.
+
+### 6.6 `email_verification_tokens`
+
+**Ownership:** Resolva authentication.
+
+This table stores account-unlocking verification tokens.
+
+Only token hashes are persisted.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Token record identifier |
+| `user_id` | UUID | NOT NULL, FK | Associated account |
+| `token_hash` | CHAR(64) | NOT NULL, UNIQUE | Hash of verification token |
+| `purpose` | TEXT | NOT NULL, CHECK | Verification purpose |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Token creation |
+| `expires_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL | Token expiration |
+| `used_at` | TIMESTAMP WITHOUT TIME ZONE | Nullable | Successful consumption |
+
+#### Purpose constraint
+
+```sql
+CHECK (purpose = 'account_unlock')
+```
+
+Registration and general account-onboarding tokens are outside the MVP.
+
+#### User relationship
+
+```sql
+user_id UUID NOT NULL
+    REFERENCES users(id)
+    ON DELETE CASCADE
+```
+
+#### Token constraints
+
+```sql
+CHECK (expires_at > created_at)
+```
+
+The token hash must be unique.
+
+Only one unused token may exist for a given user and purpose:
+
+```sql
+CREATE UNIQUE INDEX one_unused_verification_token_per_purpose
+ON email_verification_tokens (user_id, purpose)
+WHERE used_at IS NULL;
+```
+
+When issuing a replacement token, Authentication Service invalidates the previous unused token within the same transaction before inserting the replacement.
+
+Token consumption and account unlocking must also occur transactionally.
+
+#### Security requirements
+
+- Raw verification tokens must never be stored.
+- Raw verification tokens must never appear in logs.
+- Tokens must expire.
+- Tokens must be single-use.
+- A token must only be valid for its intended purpose.
+- Token validity duration is configured by Authentication Service.
+- Deleting a user deletes their associated verification tokens.
+
+### 6.7 `conversations`
+
+**Ownership:** Resolva AI conversation system.
+
+The `conversations` table stores the lifecycle and usage information of AI conversations.
+
+Each conversation belongs to exactly one authenticated user.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Conversation identifier |
+| `user_id` | UUID | NOT NULL, FK | Conversation owner |
+| `message_count` | INTEGER | NOT NULL, DEFAULT 0 | Persisted message count and next sequence allocation counter |
+| `token_count` | BIGINT | NOT NULL, DEFAULT 0 | Cumulative model token usage |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Conversation creation |
+| `closed_at` | TIMESTAMP WITHOUT TIME ZONE | Nullable | Conversation closure |
+
+#### User relationship
+
+```sql
+user_id UUID NOT NULL
+    REFERENCES users(id)
+    ON DELETE CASCADE
+```
+
+Deleting a user deletes their conversations and associated conversation data.
+
+#### Conversation lifecycle
+
+Lifecycle is represented through `closed_at`.
+
+- `closed_at IS NULL`: active conversation.
+- `closed_at IS NOT NULL`: closed conversation.
+
+A separate status column is not required.
+
+#### Active conversation uniqueness
+
+A user may have multiple closed conversations but only one active conversation.
+
+PostgreSQL enforces this using a partial unique index:
+
+```sql
+CREATE UNIQUE INDEX one_active_conversation_per_user
+ON conversations (user_id)
+WHERE closed_at IS NULL;
+```
+
+This constraint protects the invariant even when multiple backend instances attempt to create conversations concurrently.
+
+#### Usage counters
+
+```sql
+CHECK (message_count >= 0)
+```
+
+```sql
+CHECK (token_count >= 0)
+```
+
+`message_count` counts persisted messages. It is also the per-conversation sequence-allocation counter. Tool executions are not messages and do not increment `message_count`.
+
+`token_count` represents cumulative model token usage across model calls within the conversation.
+
+Counter updates must remain consistent with the corresponding persistence operations.
+
+#### Conversation index
+
+```sql
+CREATE INDEX conversations_user_created_at_idx
+ON conversations (user_id, created_at DESC);
+```
+
+### 6.8 `messages`
+
+**Ownership:** Resolva AI conversation system.
+
+The `messages` table stores persisted conversation messages.
+
+Each message belongs to exactly one conversation.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Message identifier |
+| `conversation_id` | UUID | NOT NULL, FK | Owning conversation |
+| `sequence_number` | INTEGER | NOT NULL, CHECK | Position within conversation |
+| `role` | TEXT | NOT NULL, CHECK | Message role |
+| `content` | TEXT | NOT NULL | Message content |
+| `metadata` | JSONB | Nullable | Additional structured metadata |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Message creation |
+
+#### Conversation relationship
+
+```sql
+conversation_id UUID NOT NULL
+    REFERENCES conversations(id)
+    ON DELETE CASCADE
+```
+
+Deleting a conversation deletes its messages.
+
+#### Message ordering and sequence allocation
+
+Each conversation uses a positive sequence number.
+
+```sql
+CHECK (sequence_number > 0)
+```
+
+The combination of conversation and sequence number must be unique:
+
+```sql
+UNIQUE (conversation_id, sequence_number)
+```
+
+Messages are retrieved in ascending sequence-number order.
+
+The Conversation Service allocates each sequence number by atomically incrementing the owning conversation's `message_count` and retrieving the new value:
+
+```sql
+UPDATE conversations
+SET message_count = message_count + 1
+WHERE id = $1
+RETURNING message_count;
+```
+
+The returned value is used as the new message's `sequence_number`:
+
+```sql
+INSERT INTO messages (
+    conversation_id,
+    sequence_number,
+    role,
+    content
+)
+VALUES ($1, $2, $3, $4);
+```
+
+The counter increment and message insertion must occur in the same PostgreSQL transaction. If the insert fails and the transaction rolls back, the counter increment also rolls back.
+
+Updating the conversation row serializes sequence allocation for concurrent inserts into the same conversation. Different conversations allocate independently. The unique constraint on `(conversation_id, sequence_number)` remains the final integrity guarantee.
+
+No separate sequence table or global sequence is introduced.
+
+#### Message roles
+
+```sql
+CHECK (
+    role IN ('user', 'assistant', 'system')
+)
+```
+
+Tool executions are stored separately and are not represented as independent message roles.
+
+#### Composite uniqueness
+
+The following constraint is also required:
+
+```sql
+UNIQUE (id, role)
+```
+
+It allows `tool_executions` to reference only assistant messages through a composite foreign key.
+
+#### Index
+
+```sql
+CREATE INDEX messages_conversation_sequence_idx
+ON messages (conversation_id, sequence_number);
+```
+
+#### Metadata restrictions
+
+Metadata is reserved for necessary structured message information.
+
+It must not be used to store:
+
+- Passwords.
+- Session identifiers.
+- Verification tokens.
+- Database credentials.
+- Unnecessary personal information.
+- Internal secrets.
+
+### 6.9 `tool_executions`
+
+**Ownership:** Resolva AI conversation system.
+
+The `tool_executions` table records AI tool executions associated with assistant messages.
+
+A single assistant message may initiate multiple tool executions.
+
+A tool execution is not itself a conversation message.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Execution record identifier |
+| `message_id` | UUID | NOT NULL, composite FK | Originating assistant message |
+| `message_role` | TEXT | NOT NULL, CHECK | Must be `assistant` |
+| `tool_name` | TEXT | NOT NULL | Executed tool name |
+| `tool_call_id` | TEXT | NOT NULL | SDK tool-call identifier |
+| `arguments` | JSONB | NOT NULL | Sanitized tool arguments |
+| `result` | JSONB | Nullable | Sanitized execution result |
+| `status` | TEXT | NOT NULL, CHECK | Execution state |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Execution record creation |
+
+#### Assistant-message relationship
+
+```sql
+CHECK (message_role = 'assistant')
+```
+
+The foreign key is:
+
+```sql
+FOREIGN KEY (message_id, message_role)
+    REFERENCES messages (id, role)
+    ON DELETE CASCADE
+```
+
+This guarantees that each execution references an existing assistant message.
+
+#### Tool-call uniqueness
+
+```sql
+UNIQUE (message_id, tool_call_id)
+```
+
+This prevents duplicate tool-call identifiers within the same originating assistant message.
+
+#### Execution status
+
+```sql
+CHECK (
+    status IN ('pending', 'running', 'succeeded', 'failed')
+)
+```
+
+AI Orchestration manages execution progression.
+
+#### Arguments and results
+
+Both fields use JSONB.
+
+Arguments store sanitized tool inputs. Results store sanitized execution results and may initially be `NULL`.
+
+Sensitive credentials, unnecessary personal information, and internal secrets must not be persisted.
+
+The MVP does not introduce a formal tool-versioning system.
+
+#### Index
+
+```sql
+CREATE INDEX tool_executions_message_id_idx
+ON tool_executions (message_id);
+```
+
+### 6.10 `conversation_interaction_locks`
+
+**Ownership:** Resolva Conversation Service.
+
+The platform allows only one active interaction per conversation at a time.
+
+Because the backend may run across multiple instances, this restriction cannot depend exclusively on in-memory locks.
+
+The database stores a short-lived interaction lease for each locked conversation.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `conversation_id` | UUID | Primary key, FK | Locked conversation |
+| `lock_token` | UUID | NOT NULL, UNIQUE | Unique lease ownership token |
+| `acquired_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Lease acquisition |
+| `lease_expires_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL | Lease expiration |
+
+#### Relationship
+
+```sql
+conversation_id UUID PRIMARY KEY
+    REFERENCES conversations(id)
+    ON DELETE CASCADE
+```
+
+#### Lease behavior
+
+- A backend instance must acquire the lease before starting an interaction.
+- A second instance must not execute an interaction while a valid lease exists.
+- The lock owner renews the lease while the interaction is active.
+- The owner releases the lease after the interaction completes or fails.
+- Expired leases can be replaced by another instance.
+- Release operations must verify the matching `lock_token`, preventing one instance from releasing another instance's lease.
+
+The lease is coordination state, not an authentication credential.
+
+The exact lease duration and heartbeat interval are implementation configuration.
+
+#### Index
+
+```sql
+CREATE INDEX conversation_locks_expiration_idx
+ON conversation_interaction_locks (lease_expires_at);
+```
+
+### 6.11 `knowledge_documents`
+
+**Ownership:** Resolva knowledge system.
+
+This table stores metadata for approved knowledge documents.
+
+The actual source documents remain version-controlled project files.
+
+The database stores the information required to track ingestion and retrieval.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Document identifier |
+| `source_key` | TEXT | NOT NULL, UNIQUE | Stable source identifier |
+| `title` | TEXT | NOT NULL | Document title |
+| `source_path` | TEXT | NOT NULL | Repository-relative source path |
+| `content_hash` | CHAR(64) | NOT NULL | Source-content hash |
+| `version` | INTEGER | NOT NULL | Ingested source version |
+| `status` | TEXT | NOT NULL, CHECK | Document availability |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Record creation |
+| `updated_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Last ingestion update |
+
+#### Document status
+
+```sql
+CHECK (
+    status IN ('active', 'retired')
+)
+```
+
+Only active approved documents are eligible for runtime retrieval.
+
+#### Constraints
+
+```sql
+CHECK (version > 0)
+```
+
+The `source_key` identifies a logical source document. The `content_hash` identifies the ingested source content.
+
+A changed source document must be reprocessed through the controlled ingestion workflow.
+
+### 6.12 `knowledge_chunks`
+
+**Ownership:** Resolva knowledge system.
+
+This table stores searchable chunks extracted from approved knowledge documents.
+
+Each chunk belongs to exactly one knowledge document.
+
+#### Columns
+
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `id` | UUID | Primary key | Chunk identifier |
+| `document_id` | UUID | NOT NULL, FK | Source document |
+| `chunk_index` | INTEGER | NOT NULL, CHECK | Chunk position |
+| `content` | TEXT | NOT NULL | Extracted chunk text |
+| `embedding` | VECTOR | NOT NULL | Semantic embedding |
+| `embedding_model` | TEXT | NOT NULL | Embedding model identifier |
+| `created_at` | TIMESTAMP WITHOUT TIME ZONE | NOT NULL, DEFAULT NOW() | Chunk creation |
+
+#### Relationship
+
+```sql
+document_id UUID NOT NULL
+    REFERENCES knowledge_documents(id)
+    ON DELETE CASCADE
+```
+
+#### Chunk ordering
+
+```sql
+CHECK (chunk_index >= 0)
+```
+
+```sql
+UNIQUE (document_id, chunk_index)
+```
+
+#### Embeddings
+
+The `embedding` column uses the pgvector `vector` type.
+
+The exact embedding model and vector dimension are intentionally not fixed in this document because the provider and model have not yet been selected.
+
+Before creating the final vector index:
+
+1. Select the embedding model.
+2. Establish its output dimension.
+3. Ensure all searchable vectors use a compatible dimension.
+4. Configure the appropriate vector index and distance operator.
+
+The runtime retrieval implementation must use the same embedding model configuration as the ingestion process.
+
+#### Indexes
+
+```sql
+CREATE INDEX knowledge_chunks_document_id_idx
+ON knowledge_chunks (document_id);
+```
+
+A vector index is added after the embedding model and dimension have been finalized.
+
+The index type and tuning parameters are implementation decisions based on the selected model and retrieval workload.
+
+## 7. Referential Integrity and Deletion Behavior
+
+The following deletion behavior is established:
+
+| Parent record | Dependent record | Behavior |
+|---|---|---|
+| User | Sessions | `ON DELETE CASCADE` |
+| User | Verification tokens | `ON DELETE CASCADE` |
+| User | Orders | `ON DELETE CASCADE` |
+| User | Tickets | `ON DELETE CASCADE` |
+| User | Conversations | `ON DELETE CASCADE` |
+| Employee | Tickets handled by employee | `ON DELETE SET NULL` |
+| Order | Associated tickets | `ON DELETE SET NULL (order_id)` |
+| Conversation | Messages | `ON DELETE CASCADE` |
+| Conversation | Interaction lock | `ON DELETE CASCADE` |
+| Message | Tool executions | `ON DELETE CASCADE` |
+| Knowledge document | Knowledge chunks | `ON DELETE CASCADE` |
+
+### 7.1 Account Deletion
+
+Deleting a user permanently deletes their dependent platform records.
+
+The deletion cascades to:
+
+- Sessions.
+- Verification tokens.
+- Tickets.
+- Conversations.
+- Messages.
+- Tool executions.
+- Interaction locks.
+- Orders associated with the Customer.
+
+Account deletion is not a normal dashboard operation in the MVP. It is an explicit account-maintenance operation.
+
+Because the database is shared with the store, the cascading deletion of store-owned orders must be understood and accepted before enabling account deletion in any operational workflow.
+
+### 7.2 Order Deletion
+
+Deleting an order does not delete its associated tickets.
+
+Instead, PostgreSQL sets the affected ticket's `order_id` to `NULL`.
+
+The ticket remains available for support operations.
+
+### 7.3 Ticket Deletion
+
+Approved cancellation and completion result in permanent ticket deletion.
+
+The Application Service coordinates the operation through the Transaction Manager.
+
+The MVP does not implement:
+
+- Soft deletion.
+- Ticket restoration.
+- Ticket archival.
+- A separate ticket audit-history table.
+
+### 7.4 Conversation Deletion
+
+Deleting a conversation deletes its messages, tool executions, and active interaction lock.
+
+The MVP retains closed conversations until the associated user account is deleted or an explicitly defined maintenance operation removes them.
+
+## 8. Indexing Strategy
+
+The database uses indexes for frequently executed retrieval paths and relationship lookups.
+
+The following indexes are required:
+
+| Table | Index | Purpose |
+|---|---|---|
+| `users` | Unique `LOWER(email)` | Case-insensitive login lookup |
+| `sessions` | Unique `session_token_hash` | Session validation |
+| `sessions` | `user_id` | Account-wide session revocation |
+| `sessions` | `expires_at` | Session cleanup |
+| `email_verification_tokens` | Unique `token_hash` | Token validation |
+| `email_verification_tokens` | Partial unique `(user_id, purpose)` | One unused token per purpose |
+| `tickets` | `created_at DESC` | Dashboard filtering/sorting |
+| `tickets` | `(customer_id, created_at DESC)` | Customer ticket retrieval |
+| `tickets` | `order_id` | Order relationship lookup |
+| `tickets` | `handling_employee_id` | Employee relationship lookup |
+| `orders` | `(customer_id, created_at DESC)` | Customer order retrieval, if supported by the existing `created_at` column |
+| `conversations` | Partial unique active conversation index | One active conversation per user |
+| `conversations` | `(user_id, created_at DESC)` | Conversation lookup |
+| `messages` | `(conversation_id, sequence_number)` | Ordered history retrieval |
+| `tool_executions` | `message_id` | Execution lookup |
+| `conversation_interaction_locks` | `lease_expires_at` | Expired lease cleanup |
+| `knowledge_documents` | Unique `source_key` | Source-document lookup |
+| `knowledge_chunks` | `document_id` | Document chunk retrieval |
+| `knowledge_chunks` | Vector index | Semantic retrieval, after model selection |
+
+Indexes should support actual query patterns. The MVP does not require speculative indexes for features that are not implemented.
+
+PostgreSQL automatically creates indexes for primary keys and unique constraints. Migrations must avoid creating duplicate indexes when a constraint-backed index already provides the required access path.
+
+## 9. Row-Level Security
+
+PostgreSQL RLS provides an additional database-level security boundary.
+
+RLS is enabled and forced on applicable protected tables.
+
+```sql
+ALTER TABLE tickets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tickets FORCE ROW LEVEL SECURITY;
+```
+
+The same principle applies to other protected Resolva tables. Shared store tables, especially `orders`, must be handled only after the existing store runtime's required policies and privileges have been inspected and tested.
+
+The Resolva runtime role must not be a superuser, must not have `BYPASSRLS`, and must not own protected tables.
+
+### 9.1 Transaction-Scoped Identity Context
+
+The Transaction Manager establishes authenticated identity through transaction-local PostgreSQL settings.
+
+Example:
+
+```sql
+BEGIN;
+
+SET LOCAL app.current_user_id = 'user-uuid';
+SET LOCAL app.current_user_role = 'Customer';
+
+-- Repository queries execute here.
+
+COMMIT;
+```
+
+RLS policies read these values through:
+
+```sql
+current_setting('app.current_user_id', true)
+```
+
+and:
+
+```sql
+current_setting('app.current_user_role', true)
+```
+
+The missing-setting-safe form is mandatory. Policy expressions must also handle empty or malformed values safely; invalid identity context must never be converted into an unrestricted condition.
+
+The values originate exclusively from the backend's trusted `authContext`. They must never be accepted from frontend or LLM input.
+
+The context is transaction-local and is not retained by a pooled connection after the transaction completes.
+
+These custom settings represent trusted backend context, not independent authentication. Their security depends on keeping database credentials inaccessible to untrusted clients and ensuring only trusted backend code can execute repository operations.
+
+### 9.2 RLS Access Rules
+
+The following rules define the intended database-level access boundary. They are implemented through separate table- and operation-specific policies rather than one broad policy for all operations.
+
+| Data | Customer | Employee | Admin |
+|---|---|---|---|
+| Own tickets | Read and create | — | — |
+| All tickets | — | Read/update as permitted by backend operations | Read/update/delete as permitted by backend operations |
+| Own orders | Read | — | — |
+| All orders | — | Read | Read |
+| Own conversations | Read/write own conversation data | Read/write own conversation data | Read/write own conversation data |
+| Other users' conversations | No access | No access | No access |
+| User authentication records | Restricted operation-context access only | Restricted operation-context access only | Restricted operation-context access only |
+| Session records | Restricted session operations only | Restricted session operations only | Restricted session operations only |
+| Verification tokens | Restricted verification operation only | Restricted verification operation only | Restricted verification operation only |
+| Active complaint types | Read-only through runtime | Read-only through runtime | Read-only through runtime |
+| Approved knowledge records | Runtime retrieval access | Runtime retrieval access | Runtime retrieval access |
+
+The role matrix is a database-level access boundary, not a replacement for the detailed permission matrix.
+
+For example, RLS may permit an Employee to update a ticket row, but the Application Service must still reject an operation that attempts an unauthorized status transition.
+
+Customers cannot update or delete existing tickets through the normal application paths. Employees do not receive permission to delete tickets. Admin-only ticket deletion remains enforced by the applicable policy and the shared Authorization Policy.
+
+### 9.3 Table-Specific Policy Requirements
+
+The production migration must create separate policies for the relevant SQL operations (`SELECT`, `INSERT`, `UPDATE`, and `DELETE`). A policy granting one operation must not implicitly grant another operation.
+
+The minimum policy behavior is:
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+|---|---|---|---|---|
+| `users` | Restricted operation contexts only; no ordinary broad user listing | Account-creation operation if enabled by the MVP account workflow | Scoped account-security and account-maintenance operations only | Explicit account-maintenance operation only |
+| `sessions` | Session resolution and authorized own-session operations | `session_create` context for an active account | Own-session revocation and `account_lock` context | `session_cleanup` context only |
+| `email_verification_tokens` | `account_unlock` verification context, restricted to the supplied token hash | Authorized token-issuance operation | Token consumption/replacement operations only | No ordinary runtime delete; cleanup, if later introduced, requires a dedicated context |
+| `orders` | Customer: own orders; Employee/Admin: required order reads; existing store role: separately tested compatibility access | No Resolva runtime writes | No Resolva runtime writes | No Resolva runtime writes |
+| `tickets` | Customer: own tickets; Employee/Admin: permitted operational ticket reads | Customer-owned ticket creation | Employee/Admin ticket operations | Admin only |
+| `active_complaint_types` | Read-only for runtime | No runtime writes | No runtime writes | No runtime writes |
+| `conversations` | Own conversations for all authenticated roles | Own conversation creation | Own conversation lifecycle and usage-counter updates | No ordinary runtime delete |
+| `messages` | Messages whose conversation belongs to the authenticated user | Append messages to an owned conversation | No ordinary message updates | No ordinary message deletes |
+| `tool_executions` | Executions whose originating message belongs to an owned conversation | Create executions for an owned assistant message | Update execution state/result for an owned conversation | No ordinary runtime delete |
+| `conversation_interaction_locks` | Locks for owned conversations | Acquire a lock for an owned conversation | Renew/release a lock for an owned conversation | Release a lock for an owned conversation, matching its token at the service layer |
+| `knowledge_documents` | Active approved documents for runtime retrieval; ingestion context may access required records | `knowledge_ingestion` context only | `knowledge_ingestion` context only | `knowledge_ingestion` context only |
+| `knowledge_chunks` | Chunks belonging to active approved documents | `knowledge_ingestion` context only | `knowledge_ingestion` context only | `knowledge_ingestion` context only |
+
+For dependent tables, ownership must be established through the parent relationship:
+
+- `messages` must verify ownership through `conversations.user_id`.
+- `tool_executions` must verify ownership through `messages` and their parent `conversations`.
+- `conversation_interaction_locks` must verify ownership through `conversations.user_id`.
+- `knowledge_chunks` must verify that the referenced `knowledge_documents` row is active and approved for runtime retrieval.
+
+The policy definitions must use trusted transaction-local identity or operation settings and must fail closed when those settings are absent or invalid.
+
+### 9.4 Example Ticket Policy
+
+A Customer may access only their own tickets. Employees and Admins may access all tickets required by their permitted operations.
+
+An illustrative read policy:
+
+```sql
+CREATE POLICY tickets_select_policy
+ON tickets
+FOR SELECT
+USING (
+    (
+        current_setting('app.current_user_role', true) = 'Customer'
+        AND customer_id =
+            NULLIF(
+                current_setting('app.current_user_id', true),
+                ''
+            )::UUID
+    )
+    OR
+    current_setting('app.current_user_role', true)
+        IN ('Employee', 'Admin')
+);
+```
+
+This illustrates the intended ownership/role rule. Production policies must use safe parsing or validated helper functions for identity settings so malformed values fail closed without causing unsafe casts. Policies must be tested under the actual Resolva runtime role.
+
+Write policies must be defined separately for each operation. For example, a Customer insert policy must require `customer_id` to equal the trusted current user ID; an Employee update policy must not grant delete permission; and an Admin delete policy must be separate from update permission.
+
+### 9.5 Conversation Ownership
+
+Customers, Employees, and Admins may use the AI interface according to the platform's role-specific permissions.
+
+However, every conversation belongs to exactly one user.
+
+Conversation access must therefore be restricted by `user_id`, regardless of the user's role.
+
+Messages inherit access restrictions through their owning conversation.
+
+Tool executions inherit access restrictions through their originating assistant message and conversation.
+
+RLS policies for these dependent tables must use the relevant ownership relationship rather than trusting a conversation ID supplied by the frontend.
+
+### 9.6 User Records
+
+User records contain sensitive authentication information.
+
+Ordinary application-role access must not expose the complete `users` table.
+
+Authentication and account-related operations use explicitly scoped database access contexts. Examples include:
+
+- Login email lookup.
+- Session-token-hash lookup and account-status resolution.
+- Verification-token validation and account unlocking.
+- Account-security status changes.
+
+Where practical, database column privileges or narrowly scoped repository queries must further limit which user columns are returned by each operation. RLS restricts rows; it does not by itself restrict which columns a permitted query can read.
+
+These contexts must grant only the access required for the corresponding operation.
+
+### 9.7 Shared Configuration
+
+The `active_complaint_types` table contains shared configuration.
+
+The Resolva runtime role receives read-only access. Only the database-maintenance role may modify it.
+
+### 9.8 Knowledge Data
+
+Approved knowledge documents and chunks are application-owned data.
+
+Runtime retrieval is read-only. Only the controlled ingestion process may insert, update, or retire knowledge records.
+
+User messages must never automatically become approved knowledge documents.
+
+### 9.9 Existing Store Compatibility
+
+RLS changes to `orders` must not silently break the existing store application.
+
+Before enabling and forcing RLS on `orders`, inspect the existing store runtime role, table ownership, privileges, and existing access paths. Add a role-specific compatibility policy for the existing store runtime where required and test it using the actual existing store database role.
+
+Do not grant the existing store runtime role Resolva's privileges, and do not grant the Resolva runtime role unrestricted store access merely to avoid writing appropriate policies.
+
+## 10. Database Operation Contexts
+
+Not every database operation originates from an authenticated request.
+
+The Database Access Layer must support narrowly scoped operation contexts. The Transaction Manager sets an operation context using a transaction-local custom setting, for example:
+
+```sql
+SET LOCAL app.operation = 'session_cleanup';
+```
+
+The agreed operation contexts are:
+
+| Operation context | Purpose | Required restriction |
+|---|---|---|
+| Authenticated user context | Normal protected application operations | Access only rows allowed by the trusted user ID and role |
+| `login_lookup` | Find an account using a normalized email | User lookup must be limited to the supplied normalized email; no user listing |
+| `session_resolution` | Resolve a session-token hash and retrieve the associated account's current security status | Access only the session matching the supplied token hash and its associated account information |
+| `session_create` | Create a session after successful authentication | Lock and verify the target user is active before inserting a session for that user |
+| `account_lock` | Lock an account and revoke all of its active sessions | Target only the selected user and that user's sessions |
+| `account_unlock` | Validate/consume an account-unlocking token and restore the account | Target only the supplied token and its associated user |
+| `session_cleanup` | Perform scheduled session cleanup | Delete only expired or already revoked sessions |
+| `knowledge_ingestion` | Update approved knowledge records | Restrict writes to the controlled ingestion process |
+
+These contexts are established by trusted backend code using transaction-local settings. They are not independent authentication mechanisms.
+
+Operation-specific target values, such as the normalized login email or session-token hash, must also be supplied through trusted backend transaction context or bound query parameters. They must not be accepted directly from frontend or LLM-provided database settings.
+
+The application must never silently bypass RLS because an operation lacks a normal authenticated user context.
+
+### 10.1 Login Lookup
+
+The login lookup context permits a narrowly scoped lookup using the normalized email supplied by Authentication Service. It must not permit listing or enumerating all user records.
+
+### 10.2 Session Resolution
+
+The session-resolution context permits lookup by the stored `session_token_hash` and retrieval of the associated account's `security_status` needed to validate the request. The lookup must not provide unrestricted session or user-table access.
+
+### 10.3 Session Creation
+
+Session creation must occur in a transaction that locks the relevant user row and confirms `security_status = 'active'` before inserting the new session. This uses the same user-row lock as account locking to prevent a login operation from creating a usable session after the account has been locked.
+
+### 10.4 Account Locking
+
+Changing an account to `temporarily_locked` and globally revoking its active sessions must occur in one transaction.
+
+The transaction must:
+
+1. Begin a transaction and establish the `account_lock` context.
+2. Lock the target user row using `SELECT ... FOR UPDATE`.
+3. Update the user's `security_status` to `temporarily_locked`.
+4. Revoke every currently active session belonging to that user.
+5. Commit both changes together.
+
+The session update is:
+
+```sql
+UPDATE sessions
+SET revoked_at = COALESCE(revoked_at, NOW())
+WHERE user_id = $1
+  AND revoked_at IS NULL;
+```
+
+`COALESCE` preserves any previously recorded revocation timestamp. If either the user update or session revocation fails, the transaction rolls back both changes.
+
+Session creation must lock the same user row and recheck the account status before inserting. The shared row lock serializes session creation against account locking: a session inserted first is subsequently revoked by the locking transaction; if locking occurs first, the later session-creation transaction observes the locked status and rejects session creation.
+
+The Authentication Middleware must continue checking the account's current security status on every authenticated request. Revoking session rows is an additional control and does not replace the account-status check.
+
+### 10.5 Account Unlocking
+
+Verification-token consumption and changing the account security status back to `active` must occur in one transaction. The target user row must be locked while the token is validated and consumed.
+
+Previously revoked sessions remain revoked after unlocking. The user must authenticate again and receive a new session.
+
+### 10.6 Scheduled Session Cleanup
+
+A scheduled backend job periodically removes expired and revoked sessions.
+
+The deletion condition is:
+
+```sql
+DELETE FROM sessions
+WHERE expires_at <= NOW()
+   OR revoked_at IS NOT NULL;
+```
+
+The cleanup job accesses PostgreSQL through the Database Access Layer and uses the `session_cleanup` operation context. Session validity is still checked independently by Authentication Middleware. Cleanup is not part of the authentication process.
+
+## 11. Transaction Requirements
+
+All database interactions must pass through the Database Access Layer.
+
+The Transaction Manager owns the transaction lifecycle.
+
+Its responsibilities include:
+
+1. Acquiring a connection from the shared PostgreSQL pool.
+2. Beginning a transaction.
+3. Establishing the appropriate transaction-local identity or operation context.
+4. Executing repository operations on the same connection.
+5. Committing successful operations.
+6. Rolling back failed operations.
+7. Releasing the connection safely.
+
+The Database Access Layer uses PostgreSQL's default `READ COMMITTED` transaction isolation level for the MVP. Repositories do not independently own transaction lifecycle decisions.
+
+### 11.1 Ticket Operations
+
+Ticket creation and modification must execute inside transactions.
+
+The Application Service validates the operation and lifecycle state before committing the changes.
+
+Ticket approval and permanent deletion must execute transactionally.
+
+### 11.2 Account Locking
+
+Changing an account to `temporarily_locked` and globally revoking its sessions must occur in one transaction, using the shared user-row lock described in Section 10.4.
+
+### 11.3 Account Unlocking
+
+Verification-token consumption and changing the account security status back to `active` must occur in one transaction.
+
+The token must not be reusable after successful consumption. Previously revoked sessions are not restored.
+
+### 11.4 Conversation Persistence
+
+Conversation message persistence and usage-counter updates must remain consistent.
+
+The Conversation Service must persist messages and update counters through coordinated transactions.
+
+Message sequence allocation increments `conversations.message_count` and inserts the corresponding message in the same transaction. The sequence number returned by the atomic counter update is assigned to that message.
+
+The conversation interaction lease is managed separately from the LLM request transaction. The backend must not hold a normal database transaction open throughout an external LLM call.
+
+### 11.5 Conversation Concurrency
+
+The interaction-lock record provides cross-instance coordination.
+
+Acquisition, renewal, and release must use atomic database operations.
+
+An expired lease may be replaced only after checking its expiration.
+
+A release operation must match the current lock token.
+
+Concurrent message sequence allocation is serialized by the update to the owning `conversations` row. The unique `(conversation_id, sequence_number)` constraint protects against duplicate sequence values.
+
+## 12. Migration Strategy
+
+Database changes are managed through version-controlled SQL migrations.
+
+Migrations must be applied explicitly through the migration/maintenance role.
+
+Application startup must not automatically create or alter production tables.
+
+Recommended migration order:
+
+1. Enable required PostgreSQL extensions.
+2. Inspect the complete existing store database structure, including the `orders` table, its customer relationship, dependent foreign keys, and the existing store runtime role.
+3. Create or prepare the Resolva user-account structures and establish the mapping from existing store customers to Resolva user UUIDs.
+4. Migrate `orders.id` and `orders.customer_id` to the UUID integration contract, updating all dependent references consistently while preserving all existing store-specific order columns.
+5. Verify the composite `(id, customer_id)` key and the existing store application's behavior.
+6. Create session and verification-token tables.
+7. Create complaint-type configuration and seed the initially active 20-value taxonomy.
+8. Create ticket tables and relationships, including the composite order foreign key and handling-employee foreign key.
+9. Create conversation and message tables.
+10. Create tool-execution and interaction-lock tables.
+11. Create knowledge-document and knowledge-chunk tables.
+12. Add indexes and database constraints.
+13. Create required functions and triggers, including user `updated_at` maintenance and active complaint-type validation.
+14. Configure the database timezone as `Asia/Jerusalem` and recycle pooled connections.
+15. Configure database roles and grants.
+16. Enable and force RLS on applicable tables, coordinating shared-table behavior with the existing store runtime.
+17. Create and test RLS policies and all special operation contexts.
+18. Verify application and existing store access using their actual runtime database roles.
+
+Each migration must be version-controlled and repeatable according to the project's migration-tool conventions.
+
+The UUID order migration must not be implemented from this target contract alone. The existing store DDL and dependent relationships must first be inspected so that the data conversion and foreign-key updates are accurate.
+
+## 13. Required Database Tests
+
+The schema must be tested independently of the frontend and AI agent.
+
+### 13.1 Referential Integrity
+
+- A ticket cannot reference another Customer's order.
+- A ticket can exist without an order.
+- Deleting an order sets only the associated ticket's `order_id` to `NULL`.
+- Deleting a Customer cascades to their dependent platform records and associated orders according to the selected deletion behavior.
+- Deleting an employee sets `handling_employee_id` to `NULL` without deleting the ticket.
+- Deleting a conversation cascades to messages and tool executions.
+- Deleting a message cascades to its tool executions.
+- The migrated `orders.id` and `orders.customer_id` types match their Resolva foreign-key relationships.
+- Existing store tables that reference orders remain valid after UUID migration.
+
+### 13.2 Ticket Constraints
+
+- Only permitted ticket statuses can be stored.
+- Only the 20 permanent complaint-type values can be stored.
+- Initially, all 20 complaint types are present in `active_complaint_types`.
+- Inactive complaint types cannot be assigned to new tickets.
+- Inactive complaint types cannot be assigned through complaint-type updates.
+- Unrelated description updates do not invoke active complaint-type validation.
+- A ticket can retain a previously valid complaint type after deactivation.
+- A handling employee must exist in `users`; the Application Service must reject assignment to a user who is not an Employee.
+- The database does not independently permit arbitrary ticket lifecycle transitions through a special status trigger.
+
+### 13.3 Authentication Constraints
+
+- Session-token hashes are unique.
+- User-Agent and IP-prefix fingerprints are exactly 32 bytes.
+- Raw User-Agent values and raw IP addresses are not persisted in session records.
+- IPv4 fingerprint input uses `/24` network normalization.
+- IPv6 fingerprint input uses `/56` network normalization.
+- Verification-token hashes are unique.
+- Expired sessions cannot be treated as valid by the application.
+- Revoked sessions cannot be treated as valid.
+- Only one unused verification token exists per user and purpose.
+- Verification tokens cannot be consumed more than once.
+- Account locking and global session revocation are atomic.
+- A session cannot be created after an account has been locked.
+- Session creation and account locking serialize through the same user-row lock.
+- Unlocking an account does not reactivate previously revoked sessions.
+
+### 13.4 Timestamp Constraints
+
+- A newly established database connection reports `Asia/Jerusalem` from `SHOW TIME ZONE`.
+- Timestamp defaults store Israeli local wall-clock values.
+- Existing connection-pool connections are recycled after database timezone configuration changes.
+- User `updated_at` changes on account-row updates.
+
+### 13.5 Conversation Constraints
+
+- A user cannot have two active conversations.
+- Closed conversations may coexist.
+- Message sequence numbers are unique within a conversation.
+- Message sequence numbers must be positive.
+- Concurrent inserts into one conversation receive distinct sequence numbers.
+- A failed message insert rolls back its sequence-counter increment.
+- Tool executions can reference only assistant messages.
+- Tool-call identifiers are unique within their originating assistant message.
+- Usage counters cannot become negative.
+- A conversation cannot have multiple valid interaction leases at the same time.
+
+### 13.6 RLS Tests
+
+Tests must execute using the actual Resolva runtime database role and the actual existing store runtime database role where relevant.
+
+They must verify:
+
+- Missing identity context fails closed.
+- Empty or malformed identity context does not grant access.
+- Customers cannot read other Customers' tickets.
+- Customers cannot read other Customers' orders.
+- Customers can create tickets only with their own `customer_id`.
+- Customers cannot update or delete existing tickets through ordinary application operations.
+- Employees and Admins can access the required ticket and order records.
+- Employees cannot delete tickets.
+- Admins can delete tickets only through the permitted operation.
+- Users cannot access another user's conversations.
+- Messages and tool executions inherit conversation ownership restrictions.
+- User authentication data is not exposed through ordinary application queries.
+- Login and session-resolution contexts are restricted to the supplied email or token hash.
+- Session-creation context cannot create a session for a locked account.
+- Account-lock context can revoke only the selected user's sessions.
+- Account-unlock context can consume only the intended verification token and update its associated account.
+- Session-cleanup context cannot delete active, unexpired sessions.
+- Knowledge-ingestion context is the only runtime operation context that can write approved knowledge records.
+- The existing store application retains its required access after RLS changes and order UUID migration.
+
+## 14. Explicitly Excluded Database Features
+
+The MVP does not introduce:
+
+- A separate database per company.
+- Multi-tenant organization tables.
+- A generic plug-and-play database schema adapter.
+- Ticket soft deletion.
+- Ticket archival.
+- Ticket audit history.
+- Employee assignment history.
+- General employee-management tables.
+- Customer-facing manual ticket management.
+- E-commerce order management.
+- General-purpose notification tables.
+- A background job queue.
+- AI tool-versioning tables.
+- A separate database for AI conversations.
+- A separate database for knowledge retrieval.
+- Session fingerprint key-version management.
+- General account-security audit history.
+
+These features may be considered in future versions if the product requirements justify them.
+
+## 15. Remaining Implementation Decisions and Prerequisites
+
+The logical schema and the decisions listed in this document are established. The following items still require implementation-specific verification or selection:
+
+| Item | Required action |
+|---|---|
+| Existing `orders` structure | Inspect actual columns, types, existing customer identifiers, dependent foreign keys, and store runtime behavior before applying the selected UUID migration |
+| Existing customer-to-user mapping | Establish a reliable mapping from existing store customers to Resolva `users.id` values |
+| Existing `users` structure | Confirm the existing store does not already use a conflicting `users` table and determine the migration/integration details |
+| Session lifetime | Select expiration duration |
+| Verification-token lifetime | Select expiration duration |
+| Embedding provider | Select model and vector dimension |
+| Vector index | Select index type and tuning |
+| RLS SQL implementation | Implement the table-specific policies defined in Sections 9 and 10, then test them against actual database roles |
+| Store RLS compatibility | Inspect and test the exact existing store runtime role and any required compatibility policy before forcing RLS on shared tables |
+| Migration tool | Select and configure migration tooling |
+
+The following design decisions are no longer open:
+
+- Session IP binding uses HMAC-SHA-256 of IPv4 `/24` or IPv6 `/56` network prefixes.
+- Existing order identifiers and the customer ownership relationship are to be normalized to UUID, subject to inspection of the real source schema and a safe migration plan.
+- The permanent complaint taxonomy consists of the 20 customer-oriented values defined in Section 6.3.
+- The initial active complaint-type configuration contains all 20 values.
+- Handling employees are nullable UUID references to `users(id)` with `ON DELETE SET NULL`.
+- Users contain `created_at` and `updated_at`; `updated_at` is maintained by a database trigger.
+- Account locking and session revocation occur atomically, coordinated by a user-row lock also used during session creation.
+- The database timezone is `Asia/Jerusalem`; timestamp defaults use `NOW()` with `TIMESTAMP WITHOUT TIME ZONE`.
+- Message sequence allocation atomically increments `conversations.message_count` and inserts the message in the same transaction.
+
+These remaining items do not require redesigning the overall schema. They are implementation-specific selections or integrations with existing database structures.
+
+## 16. Architectural Invariants
+
+The following database rules must remain true:
+
+1. PostgreSQL is the persistence layer for Resolva.
+2. All application database operations pass through the Database Access Layer.
+3. Platform tables use UUID primary keys.
+4. The existing `orders.id` and `orders.customer_id` relationships are normalized to UUID to match Resolva's account model.
+5. Database constraints enforce fundamental relational integrity.
+6. The database does not replace Application Service business logic.
+7. RLS is enabled and forced on applicable protected tables, with shared store compatibility explicitly preserved.
+8. The Resolva runtime role does not own protected tables or bypass RLS.
+9. Transaction-local identity and operation context originate exclusively from trusted backend code.
+10. Missing or invalid database identity context fails closed.
+11. Customer order and ticket ownership is enforced at the database level.
+12. Tickets cannot reference orders belonging to another Customer.
+13. A handling-employee reference may be null and cannot outlive the referenced employee account.
+14. Only the 20 recognized complaint types may be stored; only currently active complaint types may be newly assigned or selected through reclassification.
+15. Only one active conversation exists per user.
+16. Only one active interaction may execute per conversation.
+17. Message sequence numbers are unique and allocated transactionally per conversation.
+18. Tool executions reference assistant messages.
+19. Raw session identifiers and verification tokens are never stored.
+20. Session security binding uses a User-Agent fingerprint and normalized IP-prefix fingerprint; raw User-Agent and IP values are not stored.
+21. Account locking and global session revocation are atomic, and session creation is coordinated against account locking.
+22. Timestamp values represent Israeli local time under the `Asia/Jerusalem` database timezone configuration.
+23. Approved knowledge documents remain separate from arbitrary user content.
+24. Ticket deletion remains permanent and approval-driven.
+25. Existing store data and Resolva-owned data retain distinct privilege boundaries.
+
+---
+
+**End of document.**
