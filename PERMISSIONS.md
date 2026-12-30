@@ -295,7 +295,7 @@ For example:
 
 A Customer requests ticket `T-100`.
 
-The Application Service retrieves the ticket and verifies that its `user_id` matches the authenticated user's ID.
+The Application Service retrieves the ticket and verifies that its `customer_id` matches the authenticated user's ID.
 
 If the ticket belongs to another customer, access is denied.
 
@@ -642,8 +642,8 @@ Conceptually:
 ```sql
 BEGIN;
 
-SET LOCAL app.user_id = 'trusted-user-id';
-SET LOCAL app.user_role = 'Customer';
+SET LOCAL app.current_user_id = 'trusted-user-id';
+SET LOCAL app.current_user_role = 'Customer';
 
 -- Execute application queries.
 

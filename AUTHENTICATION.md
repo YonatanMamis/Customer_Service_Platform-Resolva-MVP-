@@ -411,7 +411,7 @@ The IP network fingerprint uses the originating address's network prefix rather 
 
 For IPv4, use a `/24` network prefix.
 
-For IPv6, use a `/64` network prefix.
+For IPv6, use a `/56` network prefix.
 
 On each authenticated request, the backend compares the current characteristics with those recorded at session creation.
 
@@ -738,7 +738,7 @@ Conceptual verification-token record:
 | `purpose` | Verification operation, such as `account_unlock` |
 | `created_at` | Issuance timestamp |
 | `expires_at` | Expiration timestamp |
-| `consumed_at` | Successful consumption timestamp, nullable |
+| `used_at` | Successful consumption timestamp, nullable |
 
 Verification tokens must not be included in application logs or error messages.
 
@@ -832,8 +832,8 @@ Conceptually:
 ```sql
 BEGIN;
 
-SET LOCAL app.user_id = 'trusted-user-id';
-SET LOCAL app.user_role = 'Customer';
+SET LOCAL app.current_user_id = 'trusted-user-id';
+SET LOCAL app.current_user_role = 'Customer';
 
 -- Execute authorized application queries.
 

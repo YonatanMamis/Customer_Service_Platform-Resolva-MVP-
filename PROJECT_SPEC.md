@@ -652,7 +652,7 @@ Acceptance criteria define the conditions that must be satisfied for an MVP feat
 
 ### AC-ADM-007 — Approve Cancellation Requests
 - An Admin can approve or reject a cancellation request only through the Canceled/Finished ticket-review page, not through the dashboard or AI agent.
-- When an Admin approves a cancellation request, the ticket is deleted according to the defined deletion rules - ON DELETE SET NULL.
+- When an Admin approves a cancellation request, the ticket is permanently deleted from the database.
 - When an Admin rejects a cancellation request:
   - The Admin can provide rejection reason by updating the description.
   - The rejection reason is recorded in the ticket description.
@@ -662,7 +662,7 @@ Acceptance criteria define the conditions that must be satisfied for an MVP feat
 
 ### AC-ADM-008 — Approve Finished Tickets
 - An Admin can approve or reject a completion only through the Canceled/Finished ticket-review page, not through the dashboard or AI agent.
-- When an Admin approves a finished ticket, the ticket is deleted according to the defined deletion rules - ON DELETE SET NULL.
+- When an Admin approves a finished ticket, the ticket is permanently deleted from the database.
 - When an Admin rejects a finished ticket:
   - The Admin can provide rejection reason by updating the description.
   - The rejection reason is recorded in the ticket description.
@@ -774,12 +774,12 @@ The selected implementation baseline includes:
 - HTTPS and HSTS.
 - Short session lifetimes and new sessionID creation after every successful authentication.
 - Reauthentication for all completed/ finished ticket page operations.
-- Account security status in User's database table with 'active' 'Temporarily_locked' possible values, setting the status to Temporarily_locked is done manually in the database itself and will
+- Account security status in User's database table with 'active' 'temporarily_locked' possible values, setting the status to temporarily_locked is done manually in the database itself and will
   *Automatically globally revoke all the user's sessions 
   *The user will not be able to log in 
-  *The AI tools check if the user's status is 'Temporarily_locked' 
+  *The AI tools check if the user's status is 'temporarily_locked' 
   *To reset the status to 'active' the user will have to perform a email verification    
-- Bind sessions to userAgent + IP address at session creation, if there's a change automatically set the user's security status to 'Temporarily_locked'
+- Bind sessions to userAgent + IP address at session creation, if there's a change automatically set the user's security status to 'temporarily_locked'
 
 ### NFR-SEC-007 — Least Privilege
 Each role and backend tool must receive only the permissions necessary to perform its intended functionality.

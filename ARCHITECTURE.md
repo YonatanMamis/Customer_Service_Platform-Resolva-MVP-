@@ -2483,16 +2483,20 @@ The selected deletion behavior is:
 | Relationship | Deletion behavior |
 |---|---|
 | User → Sessions | `ON DELETE CASCADE` |
+| User → Verification tokens | `ON DELETE CASCADE` |
 | User → Conversations | `ON DELETE CASCADE` |
 | User → Orders | `ON DELETE CASCADE` |
 | User → Tickets | `ON DELETE CASCADE` |
+| Employee → Tickets handled by employee | `ON DELETE SET NULL (handling_employee_id)` |
 | Conversation → Messages | `ON DELETE CASCADE` |
-| Assistant Message → Tool Executions | `ON DELETE CASCADE` |
+| Conversation → Interaction lock | `ON DELETE CASCADE` |
+| Message → Tool Executions | `ON DELETE CASCADE` |
 | Order → Associated Tickets | `ON DELETE SET NULL (order_id)` |
+| Knowledge Document → Knowledge Chunks | `ON DELETE CASCADE` |
 
 **Account deletion**
 
-Deleting a user automatically deletes their dependent sessions, conversations, messages, tool executions, orders, and tickets through the configured cascading relationships.
+Deleting a user automatically deletes their dependent sessions, verification tokens, conversations, messages, tool executions, orders, and tickets through the configured cascading relationships.
 
 **Order deletion**
 
@@ -2500,7 +2504,7 @@ Deleting an order independently does not delete its associated tickets. PostgreS
 
 **Conversation deletion**
 
-Deleting a conversation automatically deletes its messages and their associated tool executions.
+Deleting a conversation automatically deletes its messages, their associated tool executions, and its active interaction lock.
 
 **Ticket deletion**
 
